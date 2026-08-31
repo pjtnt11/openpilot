@@ -1,10 +1,12 @@
 import itertools
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.common.parameterized import parameterized_class
+from openpilot.common.parameterized import parameterized, parameterized_class
 
 from openpilot.cereal import log
 
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_safe_obstacle_distance, get_stopped_equivalence_factor, get_T_FOLLOW
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (
+  get_jerk_factor, get_safe_obstacle_distance, get_stopped_equivalence_factor, get_T_FOLLOW,
+)
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
 
 
@@ -28,6 +30,24 @@ def run_following_distance_simulation(v_lead, t_end=100.0, e2e=False, personalit
   valid, output = man.evaluate()
   assert valid
   return output[-1,2] - output[-1,1]
+
+
+class TestPersonalitySettings(OpenpilotTestCase):
+  @parameterized.expand([
+    (log.LongitudinalPersonality.relaxed, 1.45),
+    (log.LongitudinalPersonality.standard, 1.15),
+    (log.LongitudinalPersonality.aggressive, 0.8),
+  ])
+  def test_follow_times(self, personality, expected):
+    self.assertAlmostEqual(get_T_FOLLOW(personality), expected)
+
+  @parameterized.expand([
+    (log.LongitudinalPersonality.relaxed, 1.0),
+    (log.LongitudinalPersonality.standard, 0.5),
+    (log.LongitudinalPersonality.aggressive, 0.5),
+  ])
+  def test_jerk_factors(self, personality, expected):
+    self.assertAlmostEqual(get_jerk_factor(personality), expected)
 
 
 @parameterized_class(("e2e", "personality", "speed"), itertools.product(
