@@ -3,6 +3,7 @@ import unittest
 from opendbc.car import Bus
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
+from opendbc.car.toyota.carcontroller import get_accel_lookahead_time
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
 from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
                                                   FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
@@ -21,6 +22,11 @@ def cars_with(flags):
 
 
 class TestToyotaInterfaces(unittest.TestCase):
+  def test_frogsgomoo_accel_lookahead(self):
+    self.assertAlmostEqual(get_accel_lookahead_time(2.), 0.35)
+    self.assertAlmostEqual(get_accel_lookahead_time(3.5), 0.675)
+    self.assertAlmostEqual(get_accel_lookahead_time(5.), 1.0)
+
   def test_car_flags(self):
     # Angle and radar-ACC cars are always TSS2 cars
     assert not (cars_with(ToyotaFlags.ANGLE_CONTROL | ToyotaFlags.RADAR_ACC) - cars_with(ToyotaFlags.TSS2))
