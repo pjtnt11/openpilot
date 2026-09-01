@@ -55,6 +55,7 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
+MAX_ACCEL_FOLLOW_OFFSET = 4.0
 MIN_X_LEAD_FACTOR = 0.5
 
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
@@ -261,8 +262,9 @@ class LongitudinalMpc:
     for i in range(N):
       self.solver.cost_set(i, 'Zl', Zl)
 
-  def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard):
-    jerk_factor = get_jerk_factor(personality)
+  def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard, jerk_factor=None):
+    if jerk_factor is None:
+      jerk_factor = get_jerk_factor(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0
     cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, jerk_factor * J_EGO_COST]
     constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
@@ -307,8 +309,40 @@ class LongitudinalMpc:
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv
 
-  def update(self, radarstate, personality=log.LongitudinalPersonality.standard):
+  @staticmethod
+  def get_human_follow_values(v_ego, lead_distance, v_lead, personality=log.LongitudinalPersonality.standard, a_lead=0.):
     t_follow = get_T_FOLLOW(personality)
+    jerk_factor = get_jerk_factor(personality)
+
+    distance_factor = max(lead_distance - (v_ego * t_follow), 1.)
+    low_speed_offset = float(np.clip(STOP_DISTANCE - v_ego, 1., distance_factor))
+    # Keep the low-speed jerk adjustment through a lead slowdown. Restoring the
+    # full jerk cost as relative speed crosses zero delays braking with 0.11.2's
+    # lower stopping threshold, even though the following time has recovered.
+    jerk_factor /= low_speed_offset
+
+    if v_lead > v_ego:
+      # Bound only the strongest near-stop reduction; offsets above 2 m/s and
+      # the closing-lead adjustment retain their previous following times.
+      t_follow /= min(low_speed_offset, MAX_ACCEL_FOLLOW_OFFSET)
+
+    if v_lead < v_ego:
+      distance_factor = max(lead_distance - (v_lead * t_follow), 1.)
+      braking_offset = float(np.clip(min(v_ego - v_lead, v_lead) - COMFORT_BRAKE, 1., distance_factor))
+
+      if lead_distance >= 100.:
+        braking_offset += max(lead_distance - (v_ego * t_follow) - STOP_DISTANCE, 0.)
+
+      # Closing on a steady slower lead can use the dynamic gap, but restore
+      # the personality headway progressively as that lead brakes harder.
+      braking_offset = 1. + (braking_offset - 1.) * float(np.interp(a_lead, [-COMFORT_BRAKE, 0.], [0., 1.]))
+      t_follow /= braking_offset
+
+    return t_follow, jerk_factor
+
+  def update(self, radarstate, personality=log.LongitudinalPersonality.standard, t_follow=None):
+    if t_follow is None:
+      t_follow = get_T_FOLLOW(personality)
 
     lead_xv_0 = self.process_lead(radarstate.leadOne)
     lead_xv_1 = self.process_lead(radarstate.leadTwo)
