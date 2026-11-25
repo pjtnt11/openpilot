@@ -2414,6 +2414,7 @@ struct UIDebug {
 
 struct ManagerState {
   processes @0 :List(ProcessState);
+  chestnutPowerOffAcknowledged @1 :Bool;  # GPU rail-off command succeeded; not a voltage measurement
 
   struct ProcessState {
     name @0 :Text;
