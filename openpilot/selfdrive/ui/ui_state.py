@@ -34,6 +34,7 @@ class ChestnutState(Enum):
   DISCONNECTED = "disconnected"
   UNCOMPILED = "uncompiled"
   READY = "ready"
+  POWERED_OFF = "poweredOff"
   LOADING = "loading"
   ACTIVE = "active"
   FAILED = "failed"
@@ -228,9 +229,16 @@ class UIState:
     detected = self.sm["deviceState"].chestnutPresent
     if not self.started:
       self.chestnut_present = detected
-      self.chestnut_state = (ChestnutState.FAILED if self.chestnut_alert else
-                             ChestnutState.READY if detected and self.chestnut_compiled else
-                             ChestnutState.UNCOMPILED if detected else ChestnutState.DISCONNECTED)
+      if self.chestnut_alert:
+        self.chestnut_state = ChestnutState.FAILED
+      elif not detected:
+        self.chestnut_state = ChestnutState.DISCONNECTED
+      elif not self.chestnut_compiled:
+        self.chestnut_state = ChestnutState.UNCOMPILED
+      elif self.sm.alive["managerState"] and self.sm.valid["managerState"] and self.sm["managerState"].chestnutPowerOffAcknowledged:
+        self.chestnut_state = ChestnutState.POWERED_OFF
+      else:
+        self.chestnut_state = ChestnutState.READY
       return
 
     model_seen = self.received_since_started("modelV2")

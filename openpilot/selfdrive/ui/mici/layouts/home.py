@@ -137,7 +137,7 @@ class MiciHomeLayout(Widget):
 
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))
     self._chestnut_icon = IconWidget("icons_mici/chestnut_green.png", (54, 40))
-    self._chestnut_loading_icon = IconWidget("icons_mici/chestnut.png", (68, 40))
+    self._chestnut_neutral_icon = IconWidget("icons_mici/chestnut.png", (68, 40))
     self._chestnut_failed_icon = IconWidget("icons_mici/chestnut_orange.png", (68, 40))
     self._mic_icon = IconWidget("icons_mici/microphone.png", (32, 46))
     self._body_icon = IconWidget("icons_mici/body.png", (54, 37))
@@ -149,7 +149,7 @@ class MiciHomeLayout(Widget):
       NetworkIcon(),
       self._usb_icon,
       self._chestnut_icon,
-      self._chestnut_loading_icon,
+      self._chestnut_neutral_icon,
       self._chestnut_failed_icon,
       self._body_icon,
       self._mic_icon,
@@ -259,12 +259,13 @@ class MiciHomeLayout(Widget):
     usb_unknown = ui_state.usb_unknown
     chestnut_state = ui_state.chestnut_state
     chestnut_failed = chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED)
+    loading = chestnut_state == ChestnutState.LOADING
+    powered_off = chestnut_state == ChestnutState.POWERED_OFF
     self._usb_icon.set_visible(usb_connected and usb_unknown and not chestnut_failed)
-    self._chestnut_icon.set_visible(not usb_unknown and chestnut_state not in
-                                    (ChestnutState.LOADING, ChestnutState.UNCOMPILED, ChestnutState.FAILED) and
+    self._chestnut_icon.set_visible(not usb_unknown and not loading and not powered_off and not chestnut_failed and
                                     (usb_connected or chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE)))
-    self._chestnut_loading_icon.set_visible(not usb_unknown and chestnut_state == ChestnutState.LOADING)
-    self._chestnut_loading_icon.set_opacity(0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0)))
+    self._chestnut_neutral_icon.set_visible(not usb_unknown and (loading or powered_off))
+    self._chestnut_neutral_icon.set_opacity(0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0)) if loading else 0.65)
     self._chestnut_failed_icon.set_visible(chestnut_failed)
     self._mic_icon.set_visible(ui_state.recording_audio)
     self._body_icon.set_visible(bool(ui_state.is_body))
