@@ -2963,7 +2963,7 @@ struct ManagerState {
   struct ProcessState;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(cf7154b31a69635b, 0, 1)
+    CAPNP_DECLARE_STRUCT_HEADER(cf7154b31a69635b, 1, 1)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -21376,6 +21376,8 @@ public:
   inline bool hasProcesses() const;
   inline  ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>::Reader getProcesses() const;
 
+  inline bool getChestnutPowerOffAcknowledged() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -21410,6 +21412,9 @@ public:
   inline  ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>::Builder initProcesses(unsigned int size);
   inline void adoptProcesses(::capnp::Orphan< ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>>&& value);
   inline ::capnp::Orphan< ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>> disownProcesses();
+
+  inline bool getChestnutPowerOffAcknowledged();
+  inline void setChestnutPowerOffAcknowledged(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -50784,6 +50789,20 @@ inline void ManagerState::Builder::adoptProcesses(
 inline ::capnp::Orphan< ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>> ManagerState::Builder::disownProcesses() {
   return ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::ManagerState::ProcessState,  ::capnp::Kind::STRUCT>>::disown(_builder.getPointerField(
       ::capnp::bounded<0>() * ::capnp::POINTERS));
+}
+
+inline bool ManagerState::Reader::getChestnutPowerOffAcknowledged() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+
+inline bool ManagerState::Builder::getChestnutPowerOffAcknowledged() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+inline void ManagerState::Builder::setChestnutPowerOffAcknowledged(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
 }
 
 inline bool ManagerState::ProcessState::Reader::hasName() const {
