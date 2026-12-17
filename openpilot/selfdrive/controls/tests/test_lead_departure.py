@@ -3,6 +3,7 @@ from openpilot.cereal import log
 from opendbc.car.structs import car
 
 from openpilot.selfdrive.controls.lib.lead_departure import LeadDeparture
+from openpilot.selfdrive.modeld.constants import ModelConstants
 
 
 class TestLeadDeparture:
@@ -156,6 +157,9 @@ class PlannerMessages(dict):
       'radarState': log.RadarState.new_message(),
       'modelV2': log.ModelDataV2.new_message(),
     })
+    # The MPC consumes model acceleration samples for radar-associated leads.
+    for lead in self['modelV2'].init('leadsV3', 3):
+      lead.a = [0.] * len(ModelConstants.LEAD_T_IDXS)
     self['modelV2'].action.desiredAcceleration = 2.0
     self.logMonoTime = {'modelV2': 0}
 
@@ -233,6 +237,9 @@ class TestPlannerLeadDeparture:
         sm['radarState'].leadOne = {'present': True, 'radar': True, 'dRel': lead_distance - distance,
                                     'vLead': lead_speed, 'vRel': lead_speed - speed,
                                     'aLeadK': (lead_speed - previous_lead_speed) / 0.05, 'aLeadTau': 1.5, 'modelProb': 1.}
+        # Give the fused MPC the same observed acceleration at t=0 as radar.
+        # Later model samples assume constant speed, without future knowledge.
+        sm['modelV2'].leadsV3[0].a[0] = sm['radarState'].leadOne.aLeadK
         previous_lead_speed = lead_speed
         planner.update(sm)
         if not planner.output_should_stop and first_release is None:
