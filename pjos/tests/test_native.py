@@ -110,3 +110,20 @@ class NativeTests(unittest.TestCase):
             self.tick()
         self.params.put.assert_not_called()
         self.wake.assert_not_called()
+
+    def test_wake_only_for_one_matching_process_with_handler(self):
+        import signal
+        from update_queue import native_select
+        proc = self.root / "321"
+        proc.mkdir()
+        (proc / "comm").write_bytes(native_select.UPDATED[:15])
+        (proc / "cmdline").write_bytes(native_select.UPDATED + b"\0")
+        (proc / "stat").write_text("321 (updated) S " + "0 " * 18 + "345")
+        status = proc / "status"
+        status.write_text("SigCgt: 0000")
+        with patch.object(pathlib.Path, "glob", return_value=[proc]), patch.object(native_select.os, "kill") as kill:
+            self.assertFalse(native_select.check_native())
+            kill.assert_not_called()
+            status.write_text("SigCgt: %x" % (1 << (signal.SIGUSR2 - 1)))
+            self.assertTrue(native_select.check_native())
+            kill.assert_called_once_with(321, signal.SIGUSR2)

@@ -109,38 +109,33 @@ class NativeSelection:
             raise Invalid("Native updater origin is not the trusted fork")
 
 
-def check_native():
-    """Use existing process ownership and pidfd; never pkill broad matches."""
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        return False
-    fds = []
+def updater_identity(process):
+    """Identify only a same-user updated process with our wake handler installed."""
     try:
-        for process in Path("/proc").iterdir():
-            if not process.name.isdecimal():
-                continue
-            try:
-                if (process / "comm").read_bytes().strip() != UPDATED[:15]:
-                    continue
-                args = (process / "cmdline").read_bytes().split(b"\0")
-                if not args or args[0] != UPDATED or process.stat().st_uid != os.geteuid():
-                    continue
-                # Never deliver SIGUSR2 to an old updater with the default disposition.
-                mask = next(line for line in (process / "status").read_text().splitlines() if line.startswith("SigCgt:"))
-                if not int(mask.split()[1], 16) & (1 << (signal.SIGUSR2 - 1)):
-                    return False
-                fd = os.pidfd_open(int(process.name))
-                fds.append(fd)
-                # Reconfirm exact identity after pinning the process.
-                if (process / "cmdline").read_bytes().split(b"\0")[0] != UPDATED:
-                    return False
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                continue
-        if len(fds) != 1:
-            return False
-        signal.pidfd_send_signal(fds[0], signal.SIGUSR2)
+        if process.stat().st_uid != os.geteuid() or (process / "comm").read_bytes().strip() != UPDATED[:15]:
+            return None
+        if (process / "cmdline").read_bytes().split(b"\0")[0] != UPDATED:
+            return None
+        status = (process / "status").read_text().splitlines()
+        caught = next(line for line in status if line.startswith("SigCgt:"))
+        if not int(caught.split()[1], 16) & (1 << (signal.SIGUSR2 - 1)):
+            return None
+        # Field 22 is the kernel process start time. AGNOS lacks pidfd_open.
+        return (process / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+
+
+def check_native():
+    """Match the native UI signal path, scoped to one verified process."""
+    matches = [(p, start) for p in Path("/proc").glob("[0-9]*") if (start := updater_identity(p))]
+    if len(matches) != 1:
+        return False
+    process, start = matches[0]
+    if updater_identity(process) != start:
+        return False
+    try:
+        os.kill(int(process.name), signal.SIGUSR2)
         return True
     except OSError:
         return False
-    finally:
-        for fd in fds:
-            os.close(fd)
