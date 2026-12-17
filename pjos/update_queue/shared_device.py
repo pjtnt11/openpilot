@@ -1,0 +1,88 @@
+"""Consume only PJ-OS queue state on the normal collector check-in; stage separately."""
+from pathlib import Path
+import threading
+import time
+
+from .device import Gate, staged_commit
+from .protocol import DEVICE, STATE, Invalid
+from .shared import verify_shared
+from .stager import stage_exact
+from .worker import offroad as parked, runtime_commit
+
+
+class SharedDevice:
+    def __init__(self, transport, device, token, *, active="/data/openpilot", root=STATE, clock=time.time,
+                 offroad=None, stage=stage_exact, observed=None):
+        if not DEVICE.fullmatch(device):
+            raise Invalid("Invalid Comma identity")
+        self.root, self.active, self.transport = Path(root), Path(active), transport
+        self.root.mkdir(parents=False, exist_ok=True, mode=0o700)
+        if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
+            raise Invalid("Private update directory is unavailable")
+        self.gate = Gate(self.root, device, None, offroad or parked, clock,
+                         verifier=lambda envelope: verify_shared(envelope, token, device, clock()))
+        self.stage, self.observed = stage, observed or self.current
+        self.in_progress = threading.Lock()
+
+    def current(self):
+        from openpilot.common.params import Params
+        return runtime_commit(self.active, Params())
+
+    def receive(self, envelope):
+        state = self.gate.accept(envelope)
+        if not self.in_progress.acquire(blocking=False):
+            return
+        try:
+            threading.Thread(target=self._work, args=(envelope, state), daemon=True, name="pjos-parked-update").start()
+        except BaseException:
+            self.in_progress.release()
+            raise
+
+    def _report(self, req, state):
+        self.transport.post("updates/requests/" + req["id"] + "/status", {"status": state, "commit": req["commit"]})
+
+    def _work(self, envelope, state):
+        try:
+            req = self.gate.verifier(envelope)
+            selected = (req["branch"], req["commit"])
+            if state == "rejected":
+                self._report(req, "rejected")
+                return
+            if self.observed() == selected:
+                self.gate.state(envelope, "running")
+                self._report(req, "running")
+                return
+            if state == "running":
+                # It was previously observed running. Never turn a later change into a new stage.
+                return
+            if state == "staged":
+                if staged_commit(self.root) != selected:
+                    self.gate.state(envelope, "rejected")
+                    self._report(req, "rejected")
+                else:
+                    self._report(req, "staged")
+                return
+            if not self.gate.offroad():
+                self._report(req, "waiting_offroad")
+                return
+            if not self.gate.attempt(envelope):
+                self.gate.state(envelope, "rejected")
+                self._report(req, "rejected")
+                return
+
+            def permit(**observations):
+                return self.gate.require(envelope, self.active, req["branch"], **observations)
+
+            try:
+                self.stage(self.root, self.active, self.gate.offroad, req["branch"], req["commit"], permit)
+                self.gate.state(envelope, "staged")
+                self._report(req, "staged")
+            except (OSError, ValueError):
+                # Recheck the live gate and retry later if driving or state is unknown.
+                if not self.gate.offroad():
+                    self._report(req, "waiting_offroad")
+        except Exception:
+            # Collector traffic must continue if auth, storage, local safety or connectivity fail.
+            pass
+        finally:
+            self.in_progress.release()
