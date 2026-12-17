@@ -1,7 +1,5 @@
 """Exercise the real on-device queue worker with a fake native updater."""
-import base64
 import pathlib
-import subprocess
 import sys
 import tempfile
 import time
@@ -12,7 +10,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from update_queue import shared_device
 from update_queue.native_select import NativeSelection
-from update_queue.protocol import Invalid, NATIVE_SELECT, REPO, payload
+from update_queue.protocol import Invalid, NATIVE_SELECT, REPO
+from update_queue.shared import make_proof
 
 
 class NativeTests(unittest.TestCase):
@@ -20,13 +19,6 @@ class NativeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = pathlib.Path(tmp.name)
-        self.priv = self.root / "test.pem"
-        self.pub = self.root / "test.pub"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", self.priv], check=True)
-        subprocess.run(["openssl", "pkey", "-in", self.priv, "-pubout", "-out", self.pub], check=True)
-        verify = shared_device.verify_queue_envelope
-        self.enterContext(patch.object(shared_device, "verify_queue_envelope",
-                                       side_effect=lambda *args: verify(*args, self.pub)))
         self.sha = "b" * 40
         self.current = ("release", "a" * 40)
         self.values = dict(UpdaterState="idle", IsOffroad=True, UpdaterTargetBranch="release")
@@ -58,10 +50,13 @@ class NativeTests(unittest.TestCase):
         now = int(time.time())
         req = dict(kind=NATIVE_SELECT, id=str(uuid.uuid4()), device="deadbeef", branch=branch,
                    commit="", issued_at=now, expires_at=now+600)
-        path = self.root / "payload"
-        path.write_bytes(payload(req, "deadbeef", kind=NATIVE_SELECT))
-        sig = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-inkey", self.priv, "-rawin", "-in", path])
-        return dict(request=req, signature=base64.b64encode(sig).decode())
+        return dict(request=req, proof=make_proof(req, "test"))
+
+    def test_untrusted_credential_denied(self):
+        self.envelope["proof"] = make_proof(self.envelope["request"], "different")
+        with self.assertRaises(Invalid):
+            self.tick()
+        self.wake.assert_not_called()
 
     def tick(self):
         state = self.worker.gate.accept(self.envelope)

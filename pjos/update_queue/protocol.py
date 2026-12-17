@@ -1,9 +1,6 @@
 """Signed, fixed-purpose protocol. No remote command or configuration fields."""
-import base64
 import json
 import re
-import subprocess
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -69,36 +66,3 @@ def payload(value, device, now=None, *, fresh=True, kind=LEGACY_STAGE):
         if not start <= now < end:
             raise Invalid("Request is expired or not yet valid")
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-
-
-def signature(encoded):
-    if type(encoded) is not str or len(encoded) != 88:
-        raise Invalid("Invalid signature")
-    try:
-        data = base64.b64decode(encoded, validate=True)
-    except ValueError:
-        raise Invalid("Invalid signature") from None
-    if len(data) != 64 or base64.b64encode(data).decode("ascii") != encoded:
-        raise Invalid("Invalid signature")
-    return data
-
-
-def verify(envelope, public_key, device, now=None, *, fresh=True, kind=LEGACY_STAGE):
-    exact(envelope, ("request", "signature"))
-    request = envelope["request"]
-    data = payload(request, device, now, fresh=fresh, kind=kind)
-    sig = signature(envelope["signature"])
-    with tempfile.TemporaryDirectory(prefix="pjos-update-verify-") as tmp:
-        src = Path(tmp) / "payload"
-        dst = Path(tmp) / "signature"
-        src.write_bytes(data)
-        dst.write_bytes(sig)
-        result = subprocess.run(
-            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(public_key),
-             "-rawin", "-in", str(src), "-sigfile", str(dst)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=False, timeout=5,
-        )
-    if result.returncode:
-        raise Invalid("Invalid owner signature")
-    return request

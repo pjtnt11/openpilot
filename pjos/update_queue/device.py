@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .protocol import NATIVE_SELECT, REPO, STATE, Invalid, verify
+from .protocol import NATIVE_SELECT, REPO, STATE, Invalid
 
 
 def git(path, *args):
@@ -36,10 +36,10 @@ def offroad_observation(params, sm):
 
 
 class Gate:
-    def __init__(self, root, device, public_key, offroad, clock=time.time, *, verifier=None):
-        self.root, self.device, self.key = Path(root), device, public_key
+    def __init__(self, root, device, offroad, clock=time.time, *, verifier):
+        self.root, self.device = Path(root), device
         self.offroad, self.clock = offroad, clock
-        self.verifier = verifier or (lambda envelope: verify(envelope, self.key, self.device, self.clock()))
+        self.verifier = verifier
         self.db_path = self.root / "trusted.sqlite"
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL,"

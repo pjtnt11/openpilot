@@ -4,8 +4,8 @@ On a provisioned device, the launcher starts one unprivileged collector after th
 native overlay and AGNOS checks. The supervisor uses an exclusive lock. A missing
 token leaves the checkout inert. Keep the private token and SQLite state under
 `/data/pjos-car`, and the local `staging-enabled` switch and job history under
-`/data/pjos-update`. Never commit these. The Ed25519 public verifier in
-`update_queue/signer.pub` corresponds to the Pi's update-only signing key.
+`/data/pjos-update`. Never commit these. The same provisioned credential authenticates both kinds of requests,
+with distinct HMAC contexts for native updates and mobile staging.
 
 The collector polls the regular authenticated job lease every 30 seconds.
 Mobile HMAC requests retain their original isolated staging semantics. A signed
@@ -21,4 +21,4 @@ required AGNOS version. An ordinary restart activates a ready update. There is
 no remote reboot command. Native updates can continue after a request expires.
 Switching to a checkout without this integration removes this collector on boot.
 
-Run `python3 -m unittest discover -s pjos/tests` with OpenSSL 3 or later on PATH.
+Run `python3 -m unittest discover -s pjos/tests`.

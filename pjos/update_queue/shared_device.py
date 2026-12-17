@@ -5,20 +5,10 @@ import time
 
 from .device import Gate, staged_commit
 from .native_select import NativeSelection
-from .protocol import DEVICE, NATIVE_SELECT, STATE, Invalid, verify
+from .protocol import DEVICE, NATIVE_SELECT, STATE, Invalid
 from .shared import verify_shared
 from .stager import stage_exact
 from .worker import offroad as parked, runtime_commit
-
-
-# Public verifier travels with the reviewed checkout. The private key stays on the Pi.
-MCP_SIGNER = Path(__file__).with_name("signer.pub")
-
-
-def verify_queue_envelope(envelope, token, device, now, mcp_signer=MCP_SIGNER):
-    if isinstance(envelope, dict) and "signature" in envelope:
-        return verify(envelope, mcp_signer, device, now, kind=NATIVE_SELECT)
-    return verify_shared(envelope, token, device, now)
 
 
 class SharedDevice:
@@ -30,8 +20,8 @@ class SharedDevice:
         self.root.mkdir(parents=False, exist_ok=True, mode=0o700)
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
             raise Invalid("Private update directory is unavailable")
-        self.gate = Gate(self.root, device, None, offroad or parked, clock,
-                         verifier=lambda envelope: verify_queue_envelope(envelope, token, device, clock()))
+        self.gate = Gate(self.root, device, offroad or parked, clock,
+                         verifier=lambda envelope: verify_shared(envelope, token, device, clock()))
         self.stage, self.observed = stage, observed or self.current
         self.native = native or NativeSelection(active, lambda: (self.root / "staging-enabled").is_file())
         self.in_progress = threading.Lock()
