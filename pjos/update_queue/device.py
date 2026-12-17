@@ -6,8 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .protocol import REPO, STATE, Invalid, verify
-
+from .protocol import NATIVE_SELECT, REPO, STATE, Invalid, verify
 
 
 def git(path, *args):
@@ -64,14 +63,14 @@ class Gate:
             latest = db.execute("SELECT body FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
             if latest and json.loads(latest[0])["request"]["issued_at"] >= req["issued_at"]:
                 raise Invalid("Request predates previous authorization")
-            if db.execute("SELECT 1 FROM jobs WHERE expires>? AND status IN ('queued','staged')", (self.clock(),)).fetchone():
+            if db.execute("SELECT 1 FROM jobs WHERE expires>? AND status IN ('queued','selected','checking','staged')", (self.clock(),)).fetchone():
                 raise Invalid("Another update is pending")
             db.execute("INSERT INTO jobs(id,body,status,expires) VALUES (?,?,'queued',?)", (req["id"], body, req["expires_at"]))
         return "queued"
 
     def active(self):
         with self.db() as db:
-            row = db.execute("SELECT body,status FROM jobs WHERE expires>? AND status IN ('queued','staged') ORDER BY rowid DESC LIMIT 1",
+            row = db.execute("SELECT body,status FROM jobs WHERE expires>? AND status IN ('queued','selected','checking','staged') ORDER BY rowid DESC LIMIT 1",
                              (self.clock(),)).fetchone()
         if row is None:
             return None
@@ -108,6 +107,13 @@ class Gate:
     def state(self, envelope, status):
         req = self.verifier(envelope)
         allowed = {"staged": {"queued"}, "running": {"queued", "staged"}, "rejected": {"queued", "staged"}}
+        if req["kind"] == NATIVE_SELECT:
+            allowed = {
+                "selected": {"queued"}, "checking": {"selected"},
+                "staged": {"selected", "checking"},
+                "running": {"queued", "selected", "checking", "staged"},
+                "rejected": {"queued", "selected", "checking", "staged"},
+            }
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status, body FROM jobs WHERE id=?", (req["id"],)).fetchone()

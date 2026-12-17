@@ -4,15 +4,26 @@ import threading
 import time
 
 from .device import Gate, staged_commit
-from .protocol import DEVICE, STATE, Invalid
+from .native_select import NativeSelection
+from .protocol import DEVICE, NATIVE_SELECT, STATE, Invalid, verify
 from .shared import verify_shared
 from .stager import stage_exact
 from .worker import offroad as parked, runtime_commit
 
 
+# Public verifier travels with the reviewed checkout. The private key stays on the Pi.
+MCP_SIGNER = Path(__file__).with_name("signer.pub")
+
+
+def verify_queue_envelope(envelope, token, device, now, mcp_signer=MCP_SIGNER):
+    if isinstance(envelope, dict) and "signature" in envelope:
+        return verify(envelope, mcp_signer, device, now, kind=NATIVE_SELECT)
+    return verify_shared(envelope, token, device, now)
+
+
 class SharedDevice:
     def __init__(self, transport, device, token, *, active="/data/openpilot", root=STATE, clock=time.time,
-                 offroad=None, stage=stage_exact, observed=None):
+                 offroad=None, stage=stage_exact, observed=None, native=None):
         if not DEVICE.fullmatch(device):
             raise Invalid("Invalid Comma identity")
         self.root, self.active, self.transport = Path(root), Path(active), transport
@@ -20,8 +31,9 @@ class SharedDevice:
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
             raise Invalid("Private update directory is unavailable")
         self.gate = Gate(self.root, device, None, offroad or parked, clock,
-                         verifier=lambda envelope: verify_shared(envelope, token, device, clock()))
+                         verifier=lambda envelope: verify_queue_envelope(envelope, token, device, clock()))
         self.stage, self.observed = stage, observed or self.current
+        self.native = native or NativeSelection(active, lambda: (self.root / "staging-enabled").is_file())
         self.in_progress = threading.Lock()
 
     def current(self):
@@ -44,6 +56,9 @@ class SharedDevice:
     def _work(self, envelope, state):
         try:
             req = self.gate.verifier(envelope)
+            if req["kind"] == NATIVE_SELECT:
+                self._native(envelope, req, state)
+                return
             selected = (req["branch"], req["commit"])
             if state == "rejected":
                 self._report(req, "rejected")
@@ -86,3 +101,50 @@ class SharedDevice:
             pass
         finally:
             self.in_progress.release()
+
+    def _native(self, envelope, req, state):
+        def record(next_state):
+            self.gate.state(envelope, next_state)
+            self._report(req, next_state)
+
+        if state in ("rejected", "running"):
+            self._report(req, state)
+            return
+        observed = self.observed()
+        if not observed:
+            return
+        # A branchless notification never changes an existing branch selection.
+        branch = req["branch"] or observed[0]
+        if not self.native.ready():
+            if state == "queued":
+                self._report(req, "waiting_offroad")
+            return
+
+        def authorize():
+            if self.gate.active() != (envelope, state) or not self.native.ready():
+                raise Invalid("Native request no longer authorized")
+
+        try:
+            target = self.native.target(branch)
+            if observed == (branch, target["commit"]) and self.native.selected(branch):
+                record("running")
+                return
+            if state == "queued":
+                if not self.native.select(target, authorize, current_only=not req["branch"]):
+                    return
+                self.gate.state(envelope, "selected")
+                state = "selected"
+            if state == "selected":
+                self._report(req, state)
+            result = self.native.observation(target)
+            if result == "rejected":
+                record("rejected")
+            elif result == "staged":
+                record("staged")
+            elif state == "selected":
+                if self.native.request_check(target, authorize):
+                    record("checking")
+            elif state == "checking":
+                self._report(req, state)
+        except Invalid:
+            record("rejected")

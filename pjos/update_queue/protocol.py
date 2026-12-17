@@ -12,6 +12,8 @@ REPO = "https://github.com/pjtnt11/openpilot.git"
 BRANCH = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,119}\Z")
 PARAMS = Path("/data/params/d")
 STATE = Path("/data/pjos-update")
+LEGACY_STAGE = "stage-openpilot-v1"
+NATIVE_SELECT = "select-native-openpilot-v1"
 MAX_TTL = 3600
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DEVICE = re.compile(r"[a-f0-9]{8}\Z")
@@ -40,9 +42,9 @@ def branch(value):
     return value
 
 
-def payload(value, device, now=None, *, fresh=True):
+def payload(value, device, now=None, *, fresh=True, kind=LEGACY_STAGE):
     exact(value, ("kind", "id", "device", "branch", "commit", "issued_at", "expires_at"))
-    if value["kind"] != "stage-openpilot-v1":
+    if kind not in (LEGACY_STAGE, NATIVE_SELECT) or value["kind"] != kind:
         raise Invalid("Unexpected request kind")
     if type(device) is not str or not DEVICE.fullmatch(device) or value["device"] != device:
         raise Invalid("Wrong device")
@@ -51,8 +53,14 @@ def payload(value, device, now=None, *, fresh=True):
             raise Invalid("Invalid request id")
     except (AttributeError, TypeError, ValueError):
         raise Invalid("Invalid request id") from None
-    branch(value["branch"])
-    commit(value["commit"])
+    if kind == NATIVE_SELECT:
+        if value["branch"] != "":
+            branch(value["branch"])
+        if value["commit"] != "":
+            raise Invalid("Native updates follow a branch")
+    else:
+        branch(value["branch"])
+        commit(value["commit"])
     start, end = value["issued_at"], value["expires_at"]
     if type(start) is not int or type(end) is not int or not 0 < end - start <= MAX_TTL:
         raise Invalid("Invalid validity window")
@@ -75,10 +83,10 @@ def signature(encoded):
     return data
 
 
-def verify(envelope, public_key, device, now=None, *, fresh=True):
+def verify(envelope, public_key, device, now=None, *, fresh=True, kind=LEGACY_STAGE):
     exact(envelope, ("request", "signature"))
     request = envelope["request"]
-    data = payload(request, device, now, fresh=fresh)
+    data = payload(request, device, now, fresh=fresh, kind=kind)
     sig = signature(envelope["signature"])
     with tempfile.TemporaryDirectory(prefix="pjos-update-verify-") as tmp:
         src = Path(tmp) / "payload"
