@@ -49,6 +49,9 @@ class WaitTimeHelper:
     self.user_request = UserRequest.NONE
     signal.signal(signal.SIGHUP, self.update_now)
     signal.signal(signal.SIGUSR1, self.check_now)
+    # PJ-OS may wake a normal scheduled cycle. Unlike a manual download,
+    # this preserves the stock metered-network policy and pending UI requests.
+    signal.signal(signal.SIGUSR2, lambda *_: self.ready_event.set())
 
   def update_now(self, signum: int, frame) -> None:
     cloudlog.info("caught SIGHUP, attempting to downloading update")

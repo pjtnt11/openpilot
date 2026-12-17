@@ -80,6 +80,12 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
+
+    # Start only after an overlay swap and OS initialization. Keep telemetry
+    # independent of manager startup and off the driving process critical path.
+    if [ -r /data/pjos-car/device.token ]; then
+      PYTHONDONTWRITEBYTECODE=1 nohup nice -n 10 /usr/local/venv/bin/python "$DIR/pjos/collector/supervisor.py" </dev/null >/dev/null 2>&1 &
+    fi
   fi
 
   # write tmux scrollback to a file

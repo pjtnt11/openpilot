@@ -11,7 +11,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.utils import atomic_write
 from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.text_window import TextWindow
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import AGNOS, HARDWARE
 from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
@@ -163,6 +163,17 @@ def manager_thread() -> None:
           f.write(str(time.monotonic()))
     except Exception:
       pass
+
+    # Only the manager can accept a just-verified PJ-OS stage. Never leave
+    # an automatic reboot queued across an ignition transition or a stall.
+    if AGNOS and not started and not ignition and os.path.isfile("/data/pjos-update/restart-pending"):
+      try:
+        from pjos.update_queue.activation import accept_restart
+        if accept_restart(params, sm):
+          params.put_bool("DoReboot", True, block=True)
+          cloudlog.info("Activating parked PJ-OS update")
+      except Exception:
+        cloudlog.exception("Skipping PJ-OS update activation")
 
     # Exit main loop when uninstall/shutdown/reboot is needed
     shutdown = False
