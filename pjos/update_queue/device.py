@@ -55,24 +55,38 @@ class Gate:
         body = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            latest = db.execute("SELECT id,body,status,expires FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
             row = db.execute("SELECT status,body FROM jobs WHERE id=?", (req["id"],)).fetchone()
             if row:
+                if latest[0] != req["id"]:
+                    raise Invalid("Request predates previous authorization")
                 if row[1] != body:
-                    raise Invalid("A request identifier cannot be reused")
+                    # The queue can renew a short-lived proof after a long offline
+                    # interval. Never reset progress, revive an older job or allow
+                    # any part of the signed action to change with the window.
+                    previous = json.loads(row[1])["request"]
+                    renewed = dict(previous, issued_at=req["issued_at"], expires_at=req["expires_at"])
+                    if (renewed != req or previous["issued_at"] >= req["issued_at"]
+                            or previous["expires_at"] >= req["expires_at"]):
+                        raise Invalid("A request identifier cannot be reused")
+                    db.execute("UPDATE jobs SET body=?,expires=? WHERE id=?", (body, req["expires_at"], req["id"]))
                 return row[0]
-            latest = db.execute("SELECT body FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
-            if latest and json.loads(latest[0])["request"]["issued_at"] >= req["issued_at"]:
-                raise Invalid("Request predates previous authorization")
-            if db.execute("SELECT 1 FROM jobs WHERE expires>? AND status IN ('queued','selected','checking','staged')", (self.clock(),)).fetchone():
-                raise Invalid("Another update is pending")
+            if latest:
+                previous = json.loads(latest[1])["request"]
+                if previous["issued_at"] >= req["issued_at"]:
+                    raise Invalid("Request predates previous authorization")
+                # A legacy private stage is complete once copied. It cannot boot.
+                pending = latest[2] in ("queued", "selected", "checking") or (
+                    latest[2] == "staged" and previous["kind"] == NATIVE_SELECT)
+                if pending and latest[3] > self.clock():
+                    raise Invalid("Another update is pending")
             db.execute("INSERT INTO jobs(id,body,status,expires) VALUES (?,?,'queued',?)", (req["id"], body, req["expires_at"]))
         return "queued"
 
     def active(self):
         with self.db() as db:
-            row = db.execute("SELECT body,status FROM jobs WHERE expires>? AND status IN ('queued','selected','checking','staged') ORDER BY rowid DESC LIMIT 1",
-                             (self.clock(),)).fetchone()
-        if row is None:
+            row = db.execute("SELECT body,status,expires FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
+        if row is None or row[2] <= self.clock() or row[1] not in ("queued", "selected", "checking", "staged"):
             return None
         envelope = json.loads(row[0])
         self.verifier(envelope)

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from update_queue import shared_device
 from update_queue.native_select import NativeSelection
-from update_queue.protocol import Invalid, NATIVE_SELECT, REPO
+from update_queue.protocol import Invalid, MAX_TTL, NATIVE_SELECT, REPO
 from update_queue.shared import make_proof
 
 
@@ -33,8 +33,9 @@ class NativeTests(unittest.TestCase):
         native = NativeSelection("active", lambda: self.enabled, params=self.params, check=self.wake,
                                  git_read=self.git, finalized=self.final)
         self.transport = Mock()
+        self.now = int(time.time())
         self.worker = shared_device.SharedDevice(self.transport, "deadbeef", "test", root=self.root,
-            active="active", native=native, observed=lambda: self.current, stage=Mock())
+            active="active", native=native, observed=lambda: self.current, stage=Mock(), clock=lambda: self.now)
         self.envelope = self.request("")
 
     def git(self, path, *args):
@@ -47,10 +48,78 @@ class NativeTests(unittest.TestCase):
         raise AssertionError(args)
 
     def request(self, branch):
-        now = int(time.time())
+        now = self.now
         req = dict(kind=NATIVE_SELECT, id=str(uuid.uuid4()), device="deadbeef", branch=branch,
-                   commit="", issued_at=now, expires_at=now+600)
+                   commit="", issued_at=now, expires_at=now+MAX_TTL)
         return dict(request=req, proof=make_proof(req, "test"))
+
+    def renewed(self, envelope, **changes):
+        req = dict(envelope["request"], issued_at=self.now, expires_at=self.now + MAX_TTL, **changes)
+        return dict(request=req, proof=make_proof(req, "test"))
+
+    def test_renewal_preserves_progress_and_only_fresh_proofs_work(self):
+        self.values["IsOffroad"] = False
+        self.assertEqual(self.tick(), "waiting_offroad")
+        old = self.envelope
+        self.now += 366 * 86400
+        self.assertIsNone(self.worker.gate.active())
+        with self.assertRaises(Invalid):
+            self.worker.gate.accept(old)
+        self.envelope = self.renewed(old)
+        self.values["IsOffroad"] = True
+        self.assertEqual(self.tick(), "checking")
+        self.now += 86400
+        self.envelope = self.renewed(self.envelope)
+        self.assertEqual(self.tick(), "checking")
+        self.values["UpdateAvailable"] = True
+        (self.final / ".overlay_consistent").touch()
+        self.assertEqual(self.tick(), "staged")
+        self.now += 90 * 86400
+        self.envelope = self.renewed(self.envelope)
+        self.current = ("release", self.sha)
+        self.assertEqual(self.tick(), "running")
+        self.current = ("other", "c"*40)
+        self.now += 86400
+        self.envelope = self.renewed(self.envelope)
+        self.assertEqual(self.tick(), "running")  # Lost acknowledgement. Never reapply.
+        self.assertIsNone(self.worker.gate.active())
+        self.wake.assert_called_once()
+        self.params.put.assert_not_called()
+
+    def test_renewal_cannot_retarget_replay_or_reset_attempts(self):
+        gate = self.worker.gate
+        first = self.envelope
+        self.assertEqual(gate.accept(first), "queued")
+        self.assertTrue(gate.attempt(first))
+        self.now += MAX_TTL // 2
+        for wrong in (self.renewed(first, branch="other"), dict(self.renewed(first), proof="a"*64)):
+            with self.assertRaises(Invalid):
+                gate.accept(wrong)
+        second = self.renewed(first)
+        self.assertEqual(gate.accept(second), "queued")
+        with self.assertRaises(Invalid):
+            gate.accept(first)  # Its MAC and time window still pass.
+        self.assertEqual(gate.active(), (second, "queued"))
+        self.assertTrue(gate.attempt(second))
+        self.assertTrue(gate.attempt(second))
+        self.assertFalse(gate.attempt(second))
+        self.now += 1
+        other = self.request("release")
+        with self.assertRaises(Invalid):
+            gate.accept(other)
+        gate.state(second, "rejected")
+        self.assertEqual(gate.accept(other), "queued")
+        self.now += 1
+        with self.assertRaises(Invalid):
+            gate.accept(self.renewed(first))
+        self.assertEqual(gate.active(), (other, "queued"))
+
+    def test_concurrent_poll_does_not_replace_working_lease(self):
+        self.worker.gate.accept(self.envelope)
+        self.now += 30
+        with self.worker.in_progress:
+            self.worker.receive(self.renewed(self.envelope))
+        self.assertEqual(self.worker.gate.active(), (self.envelope, "queued"))
 
     def test_untrusted_credential_denied(self):
         self.envelope["proof"] = make_proof(self.envelope["request"], "different")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run with the installed openpilot Python environment; imports only read APIs."""
-import argparse, itertools, json, os, pathlib, signal, sys, threading, time, urllib.request, uuid
+import argparse, itertools, json, os, pathlib, signal, sys, threading, time, urllib.error, urllib.request, uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from schema import BROADCAST_SERVICES, PARAMS, GPS_SERVICES, job as validate_job, snapshot as validate_snapshot
 from collector.core import DurableState, Integrator, project, project_location
@@ -22,9 +22,9 @@ class Transport:
             return json.loads(body)
 
 class Collector:
-    def __init__(self,state_path,transport,*,accept_update=None):
+    def __init__(self,state_path,transport,*,accept_update=None,software=None):
         self.state=DurableState(state_path); self.transport=transport; self.integrator=Integrator()
-        self.accept_update=accept_update
+        self.accept_update=accept_update; self.software=software
         self.samples={}; self.location=None; self.location_due=False; self.lock=threading.Lock(); self.stop=threading.Event()
         self.decoder_ready=0; self.decoder_errors=0
         interrupted=self.state.get('active_trip')
@@ -125,7 +125,20 @@ class Collector:
         worker.join(timeout=12)
     def check_in(self):
         body={'include_update': True} if self.accept_update else {}
-        result=self.transport.post('jobs/lease',body)
+        if self.accept_update and self.software:
+            try:
+                report=self.software()
+                if report: body['software']=report
+            except Exception:
+                # Startup may precede the manager's Git params. Still lease jobs.
+                pass
+        try:
+            result=self.transport.post('jobs/lease',body)
+        except urllib.error.HTTPError as error:
+            # Older car servers reject the extra field before leasing a job.
+            if error.code!=400 or 'software' not in body: raise
+            error.close()
+            result=self.transport.post('jobs/lease',{'include_update':True})
         if self.accept_update and result.get('pending_update') is not None:
             try:
                 self.accept_update(result['pending_update'])
@@ -172,15 +185,16 @@ if __name__=='__main__':
     if not 32<=len(token)<=128: raise SystemExit('Invalid token')
     root=pathlib.Path(args.state_dir); root.mkdir(mode=0o700,parents=True,exist_ok=True)
     transport=Transport(token)
-    accept_update=None
+    updates=None
     if args.update_device:
         from update_queue.shared_device import SharedDevice
         from update_queue.worker import offroad
         # Local rollout switch: check-in and status are observable before permitting staging.
         enabled = pathlib.Path('/data/pjos-update/staging-enabled')
-        accept_update=SharedDevice(transport,args.update_device,token,
-            offroad=lambda: enabled.is_file() and offroad()).receive
-    collector=Collector(str(root/'collector.sqlite3'),transport,accept_update=accept_update)
+        updates=SharedDevice(transport,args.update_device,token,
+            offroad=lambda: enabled.is_file() and offroad())
+    collector=Collector(str(root/'collector.sqlite3'),transport,accept_update=updates.receive if updates else None,
+                        software=updates.software if updates else None)
     signal.signal(signal.SIGTERM,lambda *_:collector.stop.set()); signal.signal(signal.SIGINT,lambda *_:collector.stop.set())
     os.nice(10)
     collector.run(str(root/'collector.sqlite3'))

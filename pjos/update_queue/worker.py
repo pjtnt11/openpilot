@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 
 from .device import git, offroad_observation
-from .protocol import REPO
+from .protocol import REPO, branch, commit
 
 AGNOS_PATHS = (
     "openpilot/common/hardware/comma/agnos.json",
@@ -40,6 +40,20 @@ def runtime_commit(path, params):
             and git(path, "remote", "get-url", "origin") == REPO):
         return branch, recorded
     return None
+
+
+def runtime_software(path, params, os_version=Path("/VERSION")):
+    """Describe only the checkout corroborated by manager, never the pending overlay."""
+    current = runtime_commit(path, params)
+    if not current:
+        return None
+    version = params.get("Version")
+    if isinstance(version, bytes):
+        version = version.decode()
+    if not version or not re.fullmatch(r"[a-zA-Z0-9_.+-]{1,64}", version):
+        return None
+    return {"branch": branch(current[0]), "commit": commit(current[1]),
+            "version": version, "agnos": os_version.read_text().strip()}
 
 
 def offroad():

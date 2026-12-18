@@ -8,7 +8,7 @@ from .native_select import NativeSelection
 from .protocol import DEVICE, NATIVE_SELECT, STATE, Invalid
 from .shared import verify_shared
 from .stager import stage_exact
-from .worker import offroad as parked, runtime_commit
+from .worker import offroad as parked, runtime_commit, runtime_software
 
 
 class SharedDevice:
@@ -30,11 +30,16 @@ class SharedDevice:
         from openpilot.common.params import Params
         return runtime_commit(self.active, Params())
 
+    def software(self):
+        from openpilot.common.params import Params
+        return runtime_software(self.active, Params())
+
     def receive(self, envelope):
-        state = self.gate.accept(envelope)
         if not self.in_progress.acquire(blocking=False):
             return
         try:
+            # Don't replace the proof under a worker still using the previous lease.
+            state = self.gate.accept(envelope)
             threading.Thread(target=self._work, args=(envelope, state), daemon=True, name="pjos-parked-update").start()
         except BaseException:
             self.in_progress.release()
