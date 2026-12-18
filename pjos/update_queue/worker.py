@@ -59,5 +59,7 @@ def runtime_software(path, params, os_version=Path("/VERSION")):
 def offroad():
     from openpilot.cereal import messaging
     from openpilot.common.params import Params
-    sm = messaging.SubMaster(["deviceState", "pandaStates"], poll="deviceState")
+    # Sample at the faster ignition stream's native cadence. Polling on
+    # deviceState with a 200 ms timeout distorts the observed panda frequency.
+    sm = messaging.SubMaster(["deviceState", "pandaStates"], poll="pandaStates")
     return offroad_observation(Params(), sm)

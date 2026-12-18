@@ -21,18 +21,24 @@ def offroad_observation(params, sm):
     deadline = time.monotonic() + 2
     seen = set()
     required = {"deviceState", "pandaStates"}
-    while time.monotonic() < deadline and seen != required:
+    # A new subscriber cannot establish message frequency from a single
+    # sample. Wait for all_checks, but fail closed immediately on ignition,
+    # on-road state or an invalid sample even while the streams warm up.
+    while time.monotonic() < deadline:
         sm.update(200)
+        if not params.get_bool("IsOffroad") or any(sm.updated[s] and not sm.valid[s] for s in required):
+            return False
+        if sm.updated["deviceState"] and sm["deviceState"].started:
+            return False
+        if sm.updated["pandaStates"]:
+            pandas = list(sm["pandaStates"])
+            if not pandas or any(str(p.pandaType) == "unknown" or p.ignitionLine or p.ignitionCan for p in pandas):
+                return False
         seen.update(s for s in required if sm.updated[s])
-    if seen != required or not sm.all_checks(sorted(required)):
-        return False
-    now = time.monotonic_ns()
-    if any(not 0 <= now - sm.logMonoTime[s] <= 2_000_000_000 for s in required):
-        return False
-    pandas = list(sm["pandaStates"])
-    if not pandas or any(str(p.pandaType) == "unknown" or p.ignitionLine or p.ignitionCan for p in pandas):
-        return False
-    return not sm["deviceState"].started and params.get_bool("IsOffroad")
+        if seen == required and sm.all_checks(sorted(required)):
+            now = time.monotonic_ns()
+            return all(0 <= now - sm.logMonoTime[s] <= 2_000_000_000 for s in required)
+    return False
 
 
 class Gate:
