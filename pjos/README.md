@@ -14,6 +14,12 @@ Legacy exact-commit requests retain their original isolated staging semantics.
 The iPhone and MCP use signed native requests to select a fork branch or refresh
 the running branch.
 A refresh leaves the selected branch untouched. Requests follow the branch tip.
+An explicit branch request replaces any earlier native choice, including
+one with a pending parked countdown. A download in progress finishes first.
+The worker waits until updated is idle, sets the requested branch, and
+wakes a normal check. Only updated invalidates and rebuilds an older stage.
+Even a switch back to the already running tip waits for a conflicting boot
+marker to be cleared. A current-branch refresh cannot displace another choice.
 The checkout, Params and trusted fork must agree before reporting a running tip.
 The worker verifies the stock consistency marker, finalized Git origin, branch
 and tip before reporting a staged update.
@@ -30,6 +36,11 @@ signals from a connected Panda with controls inactive. Ignition, missing data,
 an updater change or a conflicting power action cancels the countdown. The
 worker rechecks the installed checkout, fork tip, finalized overlay, launcher
 guards and signed request before offering the restart to manager.
+It also reserves the final handoff with the authenticated queue. If the
+request has been replaced, the server is unavailable, or the response takes
+five seconds or more, the worker makes no offer. The server holds off a
+conflicting switch for at most eight seconds during that final handoff.
+Deploy the queue's reservation support before rolling out this worker.
 
 In the car, every Panda must report a connected harness. A Cuatro on a USB
 bench is identified separately. It must have a configured USB data host,

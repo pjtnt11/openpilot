@@ -84,8 +84,13 @@ class Gate:
                 # A legacy private stage is complete once copied. It cannot boot.
                 pending = latest[2] in ("queued", "selected", "checking") or (
                     latest[2] == "staged" and previous["kind"] == NATIVE_SELECT)
-                if pending and latest[3] > self.clock():
-                    raise Invalid("Another update is pending")
+                if pending:
+                    if req["kind"] == previous["kind"] == NATIVE_SELECT and req["branch"]:
+                        # Retire the old authorization and publish the new one in
+                        # the same transaction as manager's restart claim check.
+                        db.execute("UPDATE jobs SET status='superseded' WHERE id=?", (latest[0],))
+                    elif latest[3] > self.clock():
+                        raise Invalid("Another update is pending")
             db.execute("INSERT INTO jobs(id,body,status,expires) VALUES (?,?,'queued',?)", (req["id"], body, req["expires_at"]))
         return "queued"
 

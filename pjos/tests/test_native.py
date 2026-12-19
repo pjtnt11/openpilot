@@ -2,6 +2,7 @@
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -40,6 +41,8 @@ class NativeTests(unittest.TestCase):
         self.monitor.wait_parked.return_value = True
         self.offer = self.enterContext(patch.object(shared_device, "offer_restart"))
         self.transport = Mock()
+        self.transport.post.side_effect = lambda path, data: {
+            "id": path.split("/")[-2], "status": data["status"], "restart_reserved": data.get("reserve_restart", False)}
         self.now = time.time_ns() // 1_000_000_000
         self.worker = shared_device.SharedDevice(self.transport, "deadbeef", "test", root=self.root,
             active=self.active, native=native, observed=lambda: self.current, stage=Mock(), clock=lambda: self.now)
@@ -111,7 +114,7 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(gate.attempt(second))
         self.assertFalse(gate.attempt(second))
         self.now += 1
-        other = self.request("release")
+        other = self.request("")  # Refreshes never displace another request.
         with self.assertRaises(Invalid):
             gate.accept(other)
         gate.state(second, "rejected")
@@ -225,11 +228,134 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.tick(), "waiting_offroad")
         self.enabled = True
         self.values["UpdateAvailable"] = True
+        self.values["UpdaterState"] = "downloading..."
         self.tick()
         self.params.put.assert_not_called()
+        self.values["UpdaterState"] = "idle"
         self.values["UpdateAvailable"] = False
         self.assertEqual(self.tick(), "checking")
         self.params.put.assert_called_once_with("UpdaterTargetBranch", "other", block=True)
+
+    def test_explicit_switch_replaces_existing_stage_and_never_offers_the_old_tip(self):
+        self.envelope = self.request("other")
+        self.values["UpdateAvailable"] = True
+        marker = self.final / ".overlay_consistent"
+        marker.touch()
+        old = marker.stat()
+        with patch.object(self.worker.native, "git", side_effect=lambda path, *args:
+                          "release" if args[0] == "branch" else self.git(path, *args)):
+            self.assertEqual(self.tick(), "checking")
+            self.params.put.assert_called_once_with("UpdaterTargetBranch", "other", block=True)
+            self.wake.assert_called_once()
+            self.assertEqual(marker.stat().st_ino, old.st_ino)
+            self.assertEqual(self.tick(), "checking")
+            self.offer.assert_not_called()
+        self.assertEqual(self.tick(), "staged")
+        self.offer.assert_called_once()
+        self.assertEqual(self.offer.call_args.args[2], {"branch": "other", "commit": self.sha})
+
+    def test_return_to_running_commit_waits_until_foreign_boot_marker_is_replaced(self):
+        self.envelope = self.request("release")
+        self.current = ("release", self.sha)
+        self.values.update(UpdaterTargetBranch="other", UpdateAvailable=True)
+        marker = self.final / ".overlay_consistent"
+        marker.touch()
+        with patch.object(self.worker.native, "git", side_effect=lambda path, *args:
+                          "other" if args[0] == "branch" else self.git(path, *args)):
+            self.assertEqual(self.tick(), "checking")
+            self.values["UpdateAvailable"] = False
+            self.assertEqual(self.tick(), "checking")
+            self.values["UpdaterState"] = "finalizing update..."
+            marker.unlink()
+            self.assertEqual(self.tick(), "checking")
+        self.values["UpdaterState"] = "idle"
+        self.assertEqual(self.tick(), "running")
+        self.wake.assert_called_once()
+        self.offer.assert_not_called()
+
+    def test_untrusted_stage_cannot_become_a_restart(self):
+        self.envelope = self.request("other")
+        self.values["UpdateAvailable"] = True
+        (self.final / ".overlay_consistent").touch()
+        with patch.object(self.worker.native, "git", side_effect=lambda path, *args:
+                          "wrong" if path == self.final and args[0] == "remote" else self.git(path, *args)):
+            self.assertEqual(self.tick(), "rejected")
+        self.wake.assert_not_called()
+        self.offer.assert_not_called()
+
+    def test_explicit_switch_waits_for_safe_idle(self):
+        self.envelope = self.request("other")
+        for key in ("IsEngaged", "DoReboot", "DoShutdown", "DoUninstall", "DisableUpdates"):
+            self.values[key] = True
+            self.tick()
+            self.values[key] = False
+        for state in ("checking...", "downloading...", "finalizing update..."):
+            self.values["UpdaterState"] = state
+            self.tick()
+        self.params.put.assert_not_called()
+        self.wake.assert_not_called()
+        self.values["UpdaterState"] = "idle"
+        self.assertEqual(self.tick(), "checking")
+
+    def test_new_signed_selection_interrupts_parked_worker_and_retires_only_its_request(self):
+        self.values["UpdateAvailable"] = True
+        (self.final / ".overlay_consistent").touch()
+        started, resume = threading.Event(), threading.Event()
+        def wait(ready):
+            started.set()
+            return resume.wait(3) and ready()
+        self.monitor.wait_parked.side_effect = wait
+        first = self.envelope
+        self.worker.receive(first)
+        self.assertTrue(started.wait(3))
+        try:
+            self.now += 1
+            with self.assertRaises(Invalid):
+                self.worker.receive(dict(self.request("bad"), proof="0" * 64))
+            self.worker.receive(self.request(""))
+            self.assertTrue(self.worker.gate.restart_available(self.root, first["request"]))
+            self.values["UpdaterState"] = "downloading..."
+            self.worker.receive(self.request("other"))
+            self.now += 1
+            latest = self.request("final")
+            self.worker.receive(latest)
+            self.assertFalse(self.worker.gate.restart_available(self.root, first["request"], claim=True))
+        finally:
+            resume.set()
+        self.assertTrue(self.worker.in_progress.acquire(timeout=4))
+        self.worker.in_progress.release()
+        self.offer.assert_not_called()
+        self.params.put.assert_not_called()
+        self.assertEqual(self.worker.gate.active(), (latest, "queued"))
+        with self.assertRaises(Invalid):
+            self.worker.gate.accept(first)
+        with self.worker.gate.db() as db:
+            self.assertEqual(db.execute("SELECT status,attempts FROM jobs ORDER BY rowid").fetchall(),
+                             [("superseded", 0), ("superseded", 0), ("queued", 0)])
+        self.values.update(UpdaterState="idle", UpdateAvailable=False)
+        self.envelope = latest
+        self.assertEqual(self.tick(), "checking")
+        self.assertEqual(self.values["UpdaterTargetBranch"], "final")
+
+    def test_no_restart_when_final_reservation_is_missing_stale_or_late(self):
+        self.values["UpdateAvailable"] = True
+        (self.final / ".overlay_consistent").touch()
+        original = self.transport.post.side_effect
+        def post(path, data):
+            if data.get("reserve_restart"):
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            return original(path, data)
+        self.transport.post.side_effect = post
+        for response in (None, {}, OSError("offline"), {"id": "old", "status": "staged", "restart_reserved": True}):
+            self.tick()
+        self.transport.post.side_effect = original
+        with patch.object(shared_device.time, "monotonic", side_effect=[10, 16]):
+            self.tick()
+        self.offer.assert_not_called()
+        self.assertEqual(self.tick(), "staged")
+        self.offer.assert_called_once()
 
     def test_no_retarget_or_wake_when_pending_elsewhere(self):
         self.values["UpdaterTargetBranch"] = "other"

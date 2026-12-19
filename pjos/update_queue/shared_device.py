@@ -11,6 +11,10 @@ from .shared import verify_shared
 from .stager import stage_exact
 from .worker import offroad as parked, runtime_commit, runtime_software
 
+# Leave time for the manager's 1.5 s offer inside PJ-OS's eight-second
+# reservation. Start the deadline before the HTTP call, not after it returns.
+RESTART_RESPONSE_SECONDS = 5
+
 
 class SharedDevice:
     def __init__(self, transport, device, token, *, active="/data/openpilot", root=STATE, clock=time.time,  # noqa: TID251 - signed UTC timestamps
@@ -26,6 +30,8 @@ class SharedDevice:
         self.stage, self.observed = stage, observed or self.current
         self.native = native or NativeSelection(active, lambda: (self.root / "staging-enabled").is_file())
         self.in_progress = threading.Lock()
+        self._dispatch = threading.Lock()
+        self._working_id = self._next = None
 
     def current(self):
         from openpilot.common.params import Params
@@ -36,11 +42,24 @@ class SharedDevice:
         return runtime_software(self.active, Params())
 
     def receive(self, envelope):
-        if not self.in_progress.acquire(blocking=False):
-            return
+        with self._dispatch:
+            if not self.in_progress.acquire(blocking=False):
+                # A newer explicit selection can withdraw an outstanding
+                # countdown. Never renew the proof underneath its own worker.
+                req = self.gate.verifier(envelope)
+                if req["kind"] == NATIVE_SELECT and req["branch"] and req["id"] != self._working_id:
+                    self._next = (envelope, self.gate.accept(envelope))
+                return
+            try:
+                state = self.gate.accept(envelope)
+            except BaseException:
+                self.in_progress.release()
+                raise
+            self._start(envelope, state)
+
+    def _start(self, envelope, state):
+        self._working_id = envelope["request"]["id"]
         try:
-            # Don't replace the proof under a worker still using the previous lease.
-            state = self.gate.accept(envelope)
             threading.Thread(target=self._work, args=(envelope, state), daemon=True, name="pjos-parked-update").start()
         except BaseException:
             self.in_progress.release()
@@ -96,7 +115,13 @@ class SharedDevice:
             # Collector traffic must continue if auth, storage, local safety or connectivity fail.
             pass
         finally:
-            self.in_progress.release()
+            with self._dispatch:
+                if self._next is None:
+                    self._working_id = None
+                    self.in_progress.release()
+                else:
+                    pending, self._next = self._next, None
+                    self._start(*pending)
 
     def _native(self, envelope, req, state):
         def record(next_state):
@@ -122,7 +147,8 @@ class SharedDevice:
 
         try:
             target = self.native.target(branch)
-            if observed == (branch, target["commit"]) and self.native.selected(branch):
+            current = observed == (branch, target["commit"])
+            if current and not req["branch"] and self.native.selected(branch):
                 record("running")
                 return
             if state == "queued":
@@ -132,9 +158,22 @@ class SharedDevice:
                 state = "selected"
             if state == "selected":
                 self._report(req, state)
-            result = self.native.observation(target)
+            result = self.native.observation(target, allow_replacement=bool(req["branch"]))
+            if result == "busy":
+                return
             if result == "rejected":
                 record("rejected")
+            elif result == "replace":
+                # Keep the old marker in updated's hands. Its normal fetch
+                # invalidates the marker before downloading the requested tip.
+                if state == "selected" and self.native.request_check(target, authorize, replace=True):
+                    record("checking")
+                elif state == "checking":
+                    self._report(req, state)
+                return
+            elif current and self.native.idle():
+                record("running")
+                return
             elif result == "staged":
                 record("staged")
             elif state == "selected":
@@ -154,9 +193,11 @@ class SharedDevice:
         if not self.gate.restart_available(self.root, req):
             return
         marker = self.native.stage_marker()
+        deadline = None
 
         def ready():
-            return (marker is not None and self.native.install_ready(target)
+            return (self._next is None and (deadline is None or time.monotonic() < deadline)
+                    and marker is not None and self.native.install_ready(target)
                     and self.native.stage_marker() == marker)
 
         if not ready() or self.gate.active() != (envelope, "staged"):
@@ -170,4 +211,13 @@ class SharedDevice:
                 or self.native.observation(target) != "staged" or not self.native.overlay_clean()
                 or self.gate.active() != (envelope, "staged")):
             return
-        offer_restart(self.root, req, target, running, marker, monitor, ready)
+        # A new choice may have arrived at PJ-OS since our last poll, even
+        # while this worker had no network. Fail closed on a stale request,
+        # a lost response or a server that doesn't support reservations.
+        deadline = time.monotonic() + RESTART_RESPONSE_SECONDS
+        grant = self.transport.post("updates/requests/" + req["id"] + "/status",
+                                    {"status": "staged", "commit": "", "reserve_restart": True})
+        if (isinstance(grant, dict) and grant.get("id") == req["id"] and grant.get("status") == "staged"
+                and grant.get("restart_reserved") is True and ready()
+                and self.gate.active() == (envelope, "staged")):
+            offer_restart(self.root, req, target, running, marker, monitor, ready)
