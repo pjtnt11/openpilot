@@ -27,13 +27,15 @@ class NativeSelection:
         self._load_params()
         return (self.offroad() and self.params.get_bool("IsOffroad")
                 and not self.params.get_bool("DisableUpdates")
-                and not self.params.get_bool("DoReboot"))
+                and not any(self.params.get_bool(k) for k in ("IsEngaged", "DoReboot", "DoShutdown", "DoUninstall")))
+
+    def idle(self):
+        return self.ready() and _value(self.params, "UpdaterState") == "idle"
 
     def install_ready(self, target):
         """Cheap local checks, including conflicting power actions, for the final handoff."""
-        return (self.ready() and self.selected(target["branch"])
-                and self.params.get_bool("UpdateAvailable") and _value(self.params, "UpdaterState") == "idle"
-                and not any(self.params.get_bool(key) for key in ("IsEngaged", "DoShutdown", "DoUninstall"))
+        return (self.idle() and self.selected(target["branch"])
+                and self.params.get_bool("UpdateAvailable")
                 and (Path(self.active) / ".overlay_init").is_file()
                 and not (self.finalized.parent / "old_openpilot").exists())
 
@@ -58,21 +60,20 @@ class NativeSelection:
         return _value(self.params, "UpdaterTargetBranch") == branch
 
     def select(self, req, authorize, *, current_only):
-        if not self.ready():
+        if not self.idle():
             return False
         branch = req["branch"]
         if self.selected(branch):
             return True
-        if current_only or not self._idle_without_stage():
+        if current_only:
             return False
         authorize()
         self.params.put("UpdaterTargetBranch", branch, block=True)
         return _value(self.params, "UpdaterTargetBranch") == branch
 
-    def request_check(self, req, authorize):
-        self._load_params()
-        if (not self.ready() or not self._idle_without_stage()
-                or _value(self.params, "UpdaterTargetBranch") != req["branch"]):
+    def request_check(self, req, authorize, *, replace=False):
+        if (not self.idle() or not self.selected(req["branch"])
+                or (self.params.get_bool("UpdateAvailable") and not replace)):
             return False
         authorize()
         return self.check()
@@ -86,15 +87,19 @@ class NativeSelection:
             return None
         return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_mode
 
-    def observation(self, req):
+    def observation(self, req, *, allow_replacement=False):
         self._load_params()
         if _value(self.params, "UpdaterTargetBranch") != req["branch"]:
             return "rejected"
-        if (self.params.get_bool("UpdateAvailable")
-                and _value(self.params, "UpdaterState") == "idle"):
+        available = self.params.get_bool("UpdateAvailable")
+        # Changing the selection can clear UpdateAvailable before updated
+        # replaces the bootable overlay. Inspect the marker even in that gap.
+        if _value(self.params, "UpdaterState") != "idle":
+            return "busy"
+        if available or allow_replacement:
             before = self.stage_marker()
             if before is None:
-                return None
+                return "busy" if available else None
             self._require_origin()
             origin = self.git(self.finalized, "remote", "get-url", "origin")
             head = self.git(self.finalized, "rev-parse", "HEAD")
@@ -102,25 +107,22 @@ class NativeSelection:
             # Native updater can start independently. Do not report a stage
             # when it invalidates/replaces its marker during our observation.
             if (before != self.stage_marker()
-                    or not self.params.get_bool("UpdateAvailable")
+                    or self.params.get_bool("UpdateAvailable") != available
                     or _value(self.params, "UpdaterState") != "idle"):
-                return None
+                return "busy"
             if _value(self.params, "UpdaterTargetBranch") != req["branch"]:
                 return "rejected"
-            if origin != REPO or (branch, head) != (req["branch"], req["commit"]):
+            if origin != REPO:
                 return "rejected"
-            return "staged"
+            if (branch, head) != (req["branch"], req["commit"]):
+                return "replace" if allow_replacement else "rejected"
+            return "staged" if available else None
         return None
 
     def _load_params(self):
         if self.params is None:
             from openpilot.common.params import Params
             self.params = Params()
-
-    def _idle_without_stage(self):
-        return (_value(self.params, "UpdaterState") == "idle"
-                and not self.params.get_bool("UpdateAvailable")
-                and not self.params.get_bool("DoReboot"))
 
     def _require_origin(self):
         if self.git(self.active, "remote", "get-url", "origin") != REPO:

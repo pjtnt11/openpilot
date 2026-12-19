@@ -224,6 +224,7 @@ class HandoffTests(unittest.TestCase):
             "branch": "release", "rev-parse": self.target["commit"],
         }[command]
         transport = Mock()
+        transport.post.return_value = {"id": self.req["id"], "status": "staged", "restart_reserved": True}
         worker = shared_device.SharedDevice(transport, "deadbeef", "test", root=root, native=self.native,
                                             observed=lambda: self.running, clock=lambda: self.now)
 
@@ -270,7 +271,9 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(deliver(), "running")
             subscribe.assert_called_once()
         self.assertEqual([call.args[1]["status"] for call in transport.post.call_args_list],
-                         ["selected", "checking", "staged", "staged", "running"])
+                         ["selected", "checking", "staged", "staged", "staged", "running"])
+        self.assertEqual([call.args[1] for call in transport.post.call_args_list if "reserve_restart" in call.args[1]],
+                         [{"status": "staged", "commit": "", "reserve_restart": True}])
 
     def test_ignition_bad_stream_or_device_started_at_manager_vetoes(self):
         self.write_offer()
